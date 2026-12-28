@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChessBrush · Шахматная кисть для Wplace
 // @namespace    local.chessbrush.wplace
-// @version      1.0.0
+// @version      1.0.1
 // @description  Рисование через клетку с пробелом. Локальная проба и отдельный режим черновика Wplace.
 // @match        https://wplace.live/*
 // @grant        none
@@ -218,6 +218,7 @@
       text = note;
       warned = true;
     } else if (scale() < MIN_STEP) text = 'Приблизь карту колёсиком мыши';
+    else if (stroke?.paused) text = 'Пауза · ' + stroke.paused;
     else if (mode === 'try')
       text = preview.size
         ? 'Проба на экране · ' + preview.size + ' кл.'
@@ -225,7 +226,7 @@
     else if (!box) text = 'Открой Paint и выбери цвет';
     else if (!pencil()) text = 'Выбери карандаш в палитре Wplace';
     else if (swatch(box)?.id === 'color-0') text = 'Выбери непрозрачный цвет';
-    else text = 'Черновик Wplace · пробел + мышь';
+    else text = stroke ? 'Рисую · пробел зажат' : 'Черновик Wplace · пробел + мышь';
     const small = panel.classList.contains('small');
     const snapshot = [text, mode, inverse, small, warn.hidden, warned, !!preview.size].join('|');
     if (snapshot === lastUI && status.textContent === text) return;
@@ -298,8 +299,20 @@
     ctx.globalAlpha = 1;
   }
   function finish() {
+    const active = !!stroke;
     stroke = null;
     seen.clear();
+    if (active) refresh();
+    schedule();
+  }
+  // A temporary obstruction breaks only the line, not the physical key hold.
+  // Never resume from a timer, key repeat, or a camera event.
+  function pause(reason) {
+    if (!stroke || stroke.paused === reason) return;
+    stroke.paused = reason;
+    stroke.prev = null;
+    stroke.g = null;
+    refresh();
     schedule();
   }
   function setMode(name) {
@@ -370,7 +383,7 @@
       visit(x1, y1);
       return;
     }
-    for (let i = 0; i <= length && stroke; i++) {
+    for (let i = 0; i <= length && stroke && !stroke.paused; i++) {
       const x = x0 + Math.round((dx * i) / length),
         y = y0 + Math.round((dy * i) / length);
       visit(x, y);
@@ -393,15 +406,16 @@
     if (seen.has(id)) return;
     const center = g.point(x, y);
     if (!overCanvas(center)) return;
-    seen.add(id);
     if (mode === 'try') {
       if (preview.size >= MAX_PREVIEW && !preview.has(id))
         return stopWith('Пробный слой заполнен. Нажми «Очистить».');
+      seen.add(id);
       preview.set(id, stroke.color);
       return;
     }
-    if (mode !== 'live' || !acknowledged || !captured || !isReady()) return;
-    if (!stroke.box?.isConnected || !pencil()) return stopWith('Кисть остановлена. Проверь палитру.');
+    if (mode !== 'live' || !acknowledged || !captured) return;
+    if (!isReady()) return pause('карта движется');
+    if (!stroke.box?.isConnected || !pencil()) return pause('проверь карандаш');
     // DOM mouse coordinates are integer CSS pixels. Verify the destination after rounding.
     const clientX = Math.round(center.x),
       clientY = Math.round(center.y);
@@ -409,9 +423,10 @@
       map.unproject([((clientX - g.r.left) * g.w) / g.r.width, ((clientY - g.r.top) * g.h) / g.r.height])
     );
     if (modX(Math.floor(actualX)) !== modX(x) || Math.floor(actualY) !== y) {
-      return stopWith('Сетка сместилась. Приблизь карту и повтори.');
+      return pause('проверяю привязку сетки');
     }
     if (document.elementFromPoint(clientX, clientY) !== canvas) return;
+    seen.add(id);
     // One ordinary synthetic mouse click on the canvas. No submit, API calls or background queue.
     const base = {
       view: window,
@@ -429,13 +444,34 @@
   }
   function stepStroke() {
     if (!stroke) return;
-    const g = stroke.g;
-    if (!isReady() || !overCanvas(pointer) || document.hidden || !warn.hidden) return finish();
+    if (!captured || document.hidden || !warn.hidden || modalOpen()) return finish();
+    if (!isReady()) return pause('карта движется');
+    if (!overCanvas(pointer)) return pause('верни курсор на карту');
     if (mode === 'live') {
-      const problem = checkPencil();
-      if (problem) return stopWith(problem);
-      if (painting() !== stroke.box || stroke.selected !== swatch(stroke.box)?.id) return finish();
+      const box = painting();
+      if (!box || !box.getClientRects().length) return pause('жду палитру');
+      if (!pencil()) {
+        if (/--cursor-(eraser|color-picker)/.test(canvas.style.cursor))
+          return stopWith('Инструмент изменён. Зажми пробел заново.');
+        return pause('жду карандаш');
+      }
+      const selected = swatch(box)?.id;
+      if (!selected && stroke.selected) return pause('жду выбранный цвет');
+      if (selected !== stroke.selected || selected === 'color-0')
+        return stopWith('Цвет изменён. Зажми пробел заново.');
+      if (stroke.box !== box) {
+        stroke.box = box;
+        stroke.prev = null;
+        stroke.g = null;
+      }
     }
+    if (!stroke.g) stroke.g = geometry();
+    if (!stroke.g) return pause('приблизь карту');
+    if (stroke.paused) {
+      stroke.paused = '';
+      refresh();
+    }
+    const g = stroke.g;
     const here = g.cell(pointer);
     const prev = stroke.prev;
     if (prev && prev[0] === here[0] && prev[1] === here[1]) return;
@@ -461,7 +497,8 @@
       selected && selected.id !== 'color-0' ? getComputedStyle(selected).backgroundColor : '#00ae92';
     seen.clear();
     noteUntil = 0;
-    stroke = { g, box, selected: selected?.id, color, prev: null };
+    stroke = { g, box, selected: selected?.id, color, prev: null, paused: '' };
+    refresh();
     stepStroke();
     schedule();
   }
@@ -478,6 +515,14 @@
     e.preventDefault();
     e.stopImmediatePropagation();
   }
+  function modalOpen() {
+    return (
+      document.querySelector('dialog:modal') ||
+      [...document.querySelectorAll('[aria-modal="true"]:not([hidden])')].some(
+        (item) => item.getClientRects().length
+      )
+    );
+  }
   window.addEventListener(
     'keydown',
     (e) => {
@@ -487,14 +532,7 @@
         consume(e);
         return;
       }
-      if (
-        editable(e) ||
-        document.querySelector('dialog:modal') ||
-        [...document.querySelectorAll('[aria-modal="true"]:not([hidden])')].some(
-          (item) => item.getClientRects().length
-        )
-      )
-        return;
+      if (editable(e) || modalOpen()) return;
       if (e.key === 'Escape' && (!warn.hidden || stroke)) {
         if (!warn.hidden) setMode(mode);
         finish();
@@ -548,7 +586,15 @@
     pointer = null;
     finish();
   }
-  for (const name of ['blur', 'pagehide', 'pointercancel', 'resize']) window.addEventListener(name, reset);
+  for (const name of ['blur', 'pagehide', 'pointercancel']) window.addEventListener(name, reset);
+  window.addEventListener('resize', moved);
+  window.addEventListener(
+    'focusin',
+    (e) => {
+      if (stroke && editable(e)) finish();
+    },
+    true
+  );
   document.addEventListener('visibilitychange', reset);
   window.addEventListener(
     'pointerdown',
@@ -560,7 +606,7 @@
   window.addEventListener(
     'wheel',
     () => {
-      if (stroke) finish();
+      if (stroke) pause('меняется масштаб');
     },
     { capture: true, passive: true }
   );
@@ -569,17 +615,18 @@
     (e) => {
       if (!e.relatedTarget) {
         pointer = null;
-        finish();
-      }
+        pause('верни курсор на карту');
+      } else if (e.target === canvas && e.relatedTarget !== canvas) pause('верни курсор на карту');
     },
     true
   );
 
   function moved() {
-    if (stroke) finish();
+    if (stroke) pause('карта движется');
     schedule();
   }
   function settled() {
+    if (stroke?.paused) pause('продолжи движение по карте');
     if (map) lastZoom = map.getZoom();
     schedule();
     refresh();
