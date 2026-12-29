@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         ChessBrush · Шахматная кисть для Wplace
 // @namespace    local.chessbrush.wplace
-// @version      1.0.2
-// @description  Рисование через клетку с пробелом. Локальная проба и отдельный режим черновика Wplace.
+// @version      1.1.0
+// @description  Шахматная кисть с пробелом и прозрачная подсказка по обеим диагоналям. Локальная проба и черновик Wplace.
 // @match        https://wplace.live/*
 // @grant        none
 // @sandbox      raw

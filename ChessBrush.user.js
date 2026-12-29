@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         ChessBrush · Шахматная кисть для Wplace
 // @namespace    local.chessbrush.wplace
-// @version      1.0.2
-// @description  Рисование через клетку с пробелом. Локальная проба и отдельный режим черновика Wplace.
+// @version      1.1.0
+// @description  Шахматная кисть с пробелом и прозрачная подсказка по обеим диагоналям. Локальная проба и черновик Wplace.
 // @match        https://wplace.live/*
 // @grant        none
 // @sandbox      raw
@@ -48,6 +48,9 @@
       #phase i {display:block;width:20px;height:20px;border-radius:4px;box-shadow:inset 0 0 0 1px #ffffff38;
         background:repeating-conic-gradient(#84edd0 0 25%,#3a485e 0 50%) 0 0/10px 10px}
       #phase[data-inverse="1"] i {background-position:5px 0}
+      #stairs {gap:5px;padding:7px 8px}
+      #stairs[aria-pressed=true] {color:#a7fce9;background:#18443f}
+      #stairs svg {flex:none}
       #line {margin:5px 4px 0 7px;justify-content:space-between;gap:6px;font-size:12px;min-height:23px}
       #status {max-width:300px;color:#cbd5e1}
       #status[data-warn=true] {color:#ffd392}
@@ -63,9 +66,12 @@
       .small[data-mode="off"] #phase i {filter:grayscale(1)}
     </style>
     <canvas aria-hidden="true"></canvas>
-    <section hidden aria-label="Шахматная кисть">
+    <section hidden aria-label="Шахматная кисть" title="ChessBrush 1.1.0">
       <header>
         <button id="phase" title="Сдвинуть сетку на одну клетку · Alt+X"><i></i><span>Сетка А</span></button>
+        <button id="stairs" title="Диагонали от курсора или сетка 5 × 5 · Alt+L" aria-pressed="true">
+          <svg width="15" height="15" viewBox="0 0 15 15" fill="currentColor" aria-hidden="true"><path d="M0 0h3v3H0zM12 0h3v3h-3zM3 3h3v3H3zM9 3h3v3H9zM6 6h3v3H6zM3 9h3v3H3zM9 9h3v3H9zM0 12h3v3H0zM12 12h3v3h-3z"/></svg>Лесенка
+        </button>
         <nav aria-label="Режим">
           <button id="off" title="Вернуть обычную кисть Wplace · Alt+Q">Выкл</button>
           <button id="try" title="Проверить узор на локальном слое">Проба</button>
@@ -96,6 +102,7 @@
     canvas = null,
     mode = 'try',
     previousMode = 'try',
+    stairs = true,
     inverse = 0;
   let stroke = null,
     captured = false,
@@ -174,8 +181,9 @@
     return null;
   }
 
-  function geometry() {
-    if (!isReady() || Math.abs(map.getBearing()) > 0.00001 || Math.abs(map.getPitch()) > 0.00001) return null;
+  function geometry(forGuide = false) {
+    if (!map || !canvas?.isConnected || (!forGuide && map.isMoving()) ||
+        Math.abs(map.getBearing()) > 0.00001 || Math.abs(map.getPitch()) > 0.00001) return null;
     const r = canvas.getBoundingClientRect();
     const w = canvas.clientWidth,
       h = canvas.clientHeight,
@@ -217,8 +225,9 @@
     else if (performance.now() < noteUntil) {
       text = note;
       warned = true;
-    } else if (scale() < MIN_STEP) text = 'Приблизь карту колёсиком мыши';
-    else if (stroke?.paused) text = 'Пауза · ' + stroke.paused;
+    } else if (stroke?.paused) text = 'Пауза · ' + stroke.paused;
+    else if (scale() < MIN_STEP) text = 'Приблизь карту колёсиком мыши';
+    else if (stroke?.skips >= 3) text = 'Пробел зажат · сдвинься на клетку вбок';
     else if (mode === 'try')
       text = preview.size
         ? 'Проба на экране · ' + preview.size + ' кл.'
@@ -226,16 +235,17 @@
     else if (!box) text = 'Открой Paint и выбери цвет';
     else if (!pencil()) text = 'Выбери карандаш в палитре Wplace';
     else if (swatch(box)?.id === 'color-0') text = 'Выбери непрозрачный цвет';
-    else text = stroke ? 'Рисую · пробел зажат' : 'Черновик Wplace · пробел + мышь';
+    else text = stroke ? 'Пробел зажат · в штрихе ' + seen.size + ' кл.' : 'Черновик Wplace · пробел + мышь';
     const small = panel.classList.contains('small');
-    const snapshot = [text, mode, inverse, small, warn.hidden, warned, !!preview.size].join('|');
-    if (snapshot === lastUI && status.textContent === text) return;
-    lastUI = snapshot;
     if (status.textContent !== text) status.textContent = text;
     if (status.dataset.warn !== String(warned)) status.dataset.warn = String(warned);
+    const snapshot = [mode, inverse, stairs, small, warn.hidden, !!preview.size].join('|');
+    if (snapshot === lastUI) return;
+    lastUI = snapshot;
     el('#clear').hidden = mode !== 'try' || !preview.size;
     el('#line').hidden = !warn.hidden;
     panel.dataset.mode = mode;
+    el('#stairs').setAttribute('aria-pressed', String(stairs));
     for (const name of ['off', 'try', 'live'])
       el('#' + name).setAttribute('aria-pressed', String(mode === name));
     el('#phase').dataset.inverse = String(inverse);
@@ -250,7 +260,7 @@
     frame = 0;
     ctx.clearRect(0, 0, ink.width, ink.height);
     if (!map || mode === 'off' || !warn.hidden) return;
-    const g = geometry();
+    const g = geometry(true);
     if (!g) return;
     const { r, sx, sy } = g,
       dpr = Math.min(2, window.devicePixelRatio || 1);
@@ -279,21 +289,52 @@
         block(x + Math.round((g.cx - x) / WORLD) * WORLD, y, col, 0.93, Math.min(0.6, sx * 0.045));
       }
     }
-    if (
-      overCanvas(pointer) &&
-      !stroke &&
-      (painting() ? mode === 'try' || pencil() : mode === 'try' && !panel.classList.contains('small'))
-    ) {
+    // The overlay follows the pointer independently of the stroke and never dispatches input.
+    const box = painting();
+    if (overCanvas(pointer) && !modalOpen() &&
+        (box || (mode === 'try' && !panel.classList.contains('small')))) {
       const [x, y] = g.cell(pointer);
-      for (let j = -2; j <= 2; j++)
-        for (let i = -2; i <= 2; i++) {
-          if (allowed(x + i, y + j)) block(x + i, y + j, '#08dcb2', 0.24, Math.min(1, sx * 0.08));
+      const onGrid = allowed(x, y);
+      ctx.save();
+      if (box) {
+        const bounds = box.getBoundingClientRect();
+        ctx.beginPath();
+        ctx.rect(0, 0, r.width, r.height);
+        ctx.rect(bounds.left - r.left, bounds.top - r.top, bounds.width, bounds.height);
+        ctx.clip('evenodd');
+      }
+      const outline = (u, v, color, alpha, width) => {
+        const p = g.point(u, v);
+        const pad = Math.min(Math.min(sx, sy) * .22, width / 2 + .75);
+        ctx.globalAlpha = alpha;
+        ctx.lineWidth = Math.min(width, sx / 3, sy / 3);
+        ctx.strokeStyle = color;
+        ctx.strokeRect(p.x - r.left - sx / 2 + pad, p.y - r.top - sy / 2 + pad, sx - pad*2, sy - pad*2);
+      };
+      if (stairs) {
+        // Both diagonal arms keep the same parity. An amber outline means this diagonal is skipped.
+        const tint = onGrid ? '#42ffe0' : '#ffc16e';
+        for (let i = 1; i <= 10; i++) {
+          const fade = 1 - (i - 1) * .075;
+          for (const dx of [-i, i]) for (const dy of [-i, i]) {
+            const u = x + dx, v = y + dy;
+            if (v < 0 || v >= WORLD) continue;
+            block(u, v, tint, (onGrid ? .24 : .095) * fade, Math.min(1, sx * .07));
+            if (Math.min(sx, sy) >= 6) {
+              outline(u, v, '#0f233e', .62 * fade, 2.4);
+              outline(u, v, tint, .9 * fade, 1.3);
+            }
+          }
         }
-      const p = g.point(x, y);
-      ctx.globalAlpha = 1;
-      ctx.lineWidth = 1.5;
-      ctx.strokeStyle = allowed(x, y) ? '#008c75' : '#ee8544';
-      ctx.strokeRect(p.x - r.left - sx / 2 + 0.5, p.y - r.top - sy / 2 + 0.5, sx - 1, sy - 1);
+      } else {
+        for (let j = -2; j <= 2; j++)
+          for (let i = -2; i <= 2; i++) {
+            if (allowed(x + i, y + j)) block(x + i, y + j, '#08dcb2', 0.24, Math.min(1, sx * 0.08));
+          }
+      }
+      outline(x, y, '#102139', .92, 3.2);
+      outline(x, y, onGrid ? '#49ffe1' : '#ffae4f', 1, 2);
+      ctx.restore();
     }
     ctx.resetTransform();
     ctx.globalAlpha = 1;
@@ -312,6 +353,7 @@
     stroke.paused = reason;
     stroke.prev = null;
     stroke.g = null;
+    stroke.skips = 0;
     refresh();
     schedule();
   }
@@ -336,6 +378,11 @@
     preview.clear();
     refresh();
   }
+  function toggleGuide() {
+    stairs = !stairs;
+    refresh();
+    schedule();
+  }
   function action(id, fn) {
     el('#' + id).addEventListener('click', (e) => {
       if (!e.isTrusted) return;
@@ -345,6 +392,7 @@
   }
   for (const name of ['off', 'try', 'live']) action(name, () => setMode(name));
   action('back', () => setMode(mode));
+  action('stairs', toggleGuide);
   action('accept', () => {
     acknowledged = true;
     setMode('live');
@@ -393,13 +441,6 @@
     finish();
     message(text);
   }
-  function checkPencil() {
-    const box = painting();
-    if (!box || !box.getClientRects().length) return 'Сначала открой Paint и выбери цвет';
-    if (!pencil()) return 'Нужен обычный карандаш Wplace';
-    if (swatch(box)?.id === 'color-0') return 'Выбери непрозрачный цвет';
-    return '';
-  }
   function outputCell(g, x, y) {
     if (!stroke || !allowed(x, y) || y < 0 || y >= WORLD) return;
     const id = y * WORLD + modX(x);
@@ -444,7 +485,9 @@
   }
   function stepStroke() {
     if (!stroke) return;
-    if (!captured || document.hidden || !warn.hidden || modalOpen()) return finish();
+    if (!captured || document.hidden || !warn.hidden) return finish();
+    if (modalOpen()) return pause('открыто окно');
+    if (pointer?.buttons) return pause('отпусти кнопку мыши');
     if (!isReady()) return pause('карта движется');
     if (!overCanvas(pointer)) return pause('верни курсор на карту');
     if (mode === 'live') {
@@ -475,30 +518,33 @@
     const here = g.cell(pointer);
     const prev = stroke.prev;
     if (prev && prev[0] === here[0] && prev[1] === here[1]) return;
+    let hitGrid = false;
     stroke.prev = here;
-    visitSegment(prev || here, here, (x, y) => outputCell(g, x, y));
-    if (mode === 'try') {
-      refresh();
-      schedule();
-    }
+    visitSegment(prev || here, here, (x, y) => {
+      if (allowed(x, y)) hitGrid = true;
+      outputCell(g, x, y);
+    });
+    if (stroke && !stroke.paused) stroke.skips = hitGrid ? 0 : stroke.skips + 1;
+    refresh();
+    schedule();
   }
   function begin() {
     if (!warn.hidden || mode === 'off') return;
-    if (!overCanvas(pointer)) return message('Сначала наведи мышь на карту');
-    const g = geometry();
-    if (!g) return message('Останови карту и увеличь масштаб');
-    if (mode === 'live') {
-      const problem = checkPencil();
-      if (problem) return message(problem);
-    }
     const box = painting(),
       selected = swatch(box);
+    if (mode === 'live') {
+      if (!box || !box.getClientRects().length) return message('Сначала открой Paint и выбери цвет');
+      if (selected?.id === 'color-0') return message('Выбери непрозрачный цвет');
+      if (/--cursor-(eraser|color-picker)/.test(canvas.style.cursor))
+        return message('Нужен обычный карандаш Wplace');
+    }
     const color =
       selected && selected.id !== 'color-0' ? getComputedStyle(selected).backgroundColor : '#00ae92';
     seen.clear();
     noteUntil = 0;
-    stroke = { g, box, selected: selected?.id, color, prev: null, paused: '' };
-    refresh();
+    // Keep a pending stroke even if Space was pressed during scroll easing,
+    // a drag or a temporary overlay. Only a fresh pointer move can resume it.
+    stroke = { g: null, box, selected: selected?.id, color, prev: null, paused: '', skips: 0 };
     stepStroke();
     schedule();
   }
@@ -528,21 +574,26 @@
     (e) => {
       if (!e.isTrusted || e.isComposing || e.defaultPrevented || panel.hidden) return;
       const space = e.code === 'Space' || e.key === ' ';
-      if (space && captured) {
+      if (space && captured && (e.repeat || stroke)) {
         consume(e);
         return;
       }
-      if (editable(e) || modalOpen()) return;
+      if (editable(e)) return;
+      if (modalOpen()) {
+        if (e.key === 'Escape' && stroke) finish();
+        return;
+      }
       if (e.key === 'Escape' && (!warn.hidden || stroke)) {
         if (!warn.hidden) setMode(mode);
         finish();
         consume(e);
         return;
       }
-      if (e.altKey && !e.shiftKey && !e.ctrlKey && !e.metaKey && (e.code === 'KeyX' || e.code === 'KeyQ')) {
+      if (e.altKey && !e.shiftKey && !e.ctrlKey && !e.metaKey && ['KeyX','KeyQ','KeyL'].includes(e.code)) {
         consume(e);
         if (e.repeat) return;
         if (e.code === 'KeyX') flip();
+        else if (e.code === 'KeyL') toggleGuide();
         else setMode(mode === 'off' ? previousMode : 'off');
         return;
       }
@@ -570,13 +621,9 @@
     'mousemove',
     (e) => {
       if (!e.isTrusted || panel.hidden) return;
-      pointer = { x: e.clientX, y: e.clientY };
-      if (e.buttons) {
-        if (stroke) finish();
-        return;
-      }
+      pointer = { x: e.clientX, y: e.clientY, buttons: e.buttons };
       if (stroke) stepStroke();
-      if (!stroke && mode !== 'off' && (preview.size || !panel.classList.contains('small') || painting()))
+      if (mode !== 'off' && (stroke || preview.size || !panel.classList.contains('small') || painting()))
         schedule();
     },
     { capture: true, passive: true }
@@ -599,7 +646,24 @@
   window.addEventListener(
     'pointerdown',
     (e) => {
-      if (e.isTrusted && stroke) finish();
+      if (!e.isTrusted || panel.hidden) return;
+      pointer = { x: e.clientX, y: e.clientY, buttons: e.buttons };
+      if (stroke) {
+        if (e.target === canvas && e.pointerType === 'mouse') {
+          pause('отпусти кнопку мыши');
+        } else finish();
+      }
+      schedule();
+    },
+    true
+  );
+  window.addEventListener(
+    'pointerup',
+    (e) => {
+      if (!e.isTrusted || panel.hidden) return;
+      pointer = { x: e.clientX, y: e.clientY, buttons: e.buttons };
+      if (stroke && !e.buttons) pause('продолжи движение по карте');
+      schedule();
     },
     true
   );
@@ -616,6 +680,7 @@
       if (!e.relatedTarget) {
         pointer = null;
         pause('верни курсор на карту');
+        schedule();
       } else if (e.target === canvas && e.relatedTarget !== canvas) pause('верни курсор на карту');
     },
     true
@@ -634,6 +699,7 @@
   function disconnect() {
     if (map) {
       map.off('movestart', moved);
+      map.off('move', moved);
       map.off('moveend', settled);
       map.off('resize', moved);
     }
@@ -672,6 +738,7 @@
         map = candidate;
         canvas = node;
         map.on('movestart', moved);
+        map.on('move', moved);
         map.on('moveend', settled);
         map.on('resize', moved);
         panel.hidden = false;
